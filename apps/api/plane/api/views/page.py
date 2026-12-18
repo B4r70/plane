@@ -277,8 +277,13 @@ class PageDetailAPIEndpoint(BaseAPIView):
         if serializer.is_valid():
             page = serializer.save()
 
-            # A03: capture page transaction with sanitized content
+            # A03: when description_html changes, clear the Yjs binary so the
+            # collaboration service reconverts from HTML on next editor open
+            # (fetchDocument converts only when binaryData.byteLength === 0).
             if request.data.get("description_html") is not None:
+                Page.objects.filter(pk=pk).update(
+                    description_binary=None, description_json={},
+                )
                 page_transaction.delay(
                     new_description_html=page.description_html or "<p></p>",
                     old_description_html=old_description_html,

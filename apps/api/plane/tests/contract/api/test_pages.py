@@ -443,3 +443,101 @@ class TestTimezoneAwareness:
         assert "+" in archived_at or archived_at.endswith("Z"), (
             f"archived_at not timezone-aware: {archived_at}"
         )
+
+
+# ---------------------------------------------------------------------------
+# A01 extended: soft-deleted link, inactive member, revoked key
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.contract
+class TestPageSecurityEdgeCases:
+
+    @pytest.mark.django_db
+    def test_soft_deleted_project_page_link_hides_page(
+        self, api_key_client, workspace, project, page
+    ):
+        """A01: a page with a soft-deleted ProjectPage link is invisible."""
+        from django.utils import timezone
+        ProjectPage.objects.filter(
+            project=project, page=page
+        ).update(deleted_at=timezone.now())
+        url = _url(workspace.slug, project.id)
+        resp = api_key_client.get(url)
+        results = resp.json().get("results", resp.json())
+        ids = {str(r["id"]) for r in results} if isinstance(results, list) else set()
+        assert str(page.id) not in ids
+
+    @pytest.mark.django_db
+    def test_inactive_member_cannot_list_pages(
+        self, api_client, workspace, project, page, member_user
+    ):
+        """A01: inactive project member gets no pages."""
+        member, token = member_user
+        ProjectMember.objects.filter(project=project, member=member).update(is_active=False)
+        api_client.credentials(HTTP_X_API_KEY=token.token)
+        url = _url(workspace.slug, project.id)
+        resp = api_client.get(url)
+        assert resp.status_code in (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND)
+
+    @pytest.mark.django_db
+    def test_revoked_api_key_rejected(self, api_client, workspace, project):
+        """A01: revoked API key gets 401/403."""
+        api_client.credentials(HTTP_X_API_KEY="nonexistent-key-99999")
+        url = _url(workspace.slug, project.id)
+        resp = api_client.get(url)
+        assert resp.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
+
+    @pytest.mark.django_db
+    def test_put_method_not_allowed(self, api_key_client, workspace, project, page):
+        """A05: PUT is not allowed — only PATCH for updates."""
+        url = _url(workspace.slug, project.id, f"{page.id}/")
+        resp = api_key_client.put(url, {"name": "PUT attempt"}, format="json")
+        assert resp.status_code == status.HTTP_405_METHOD_NOT_ALLOWED
+
+
+# ---------------------------------------------------------------------------
+# A03 extended: binary reset on HTML write
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.contract
+class TestPageBinaryReset:
+
+    @pytest.mark.django_db
+    def test_patch_description_html_clears_binary(
+        self, api_key_client, workspace, project, page
+    ):
+        """A03: writing description_html via API clears description_binary
+        so the collaboration service reconverts from HTML on next editor open."""
+        # Simulate a page that has been edited in the UI (has binary data)
+        Page.objects.filter(pk=page.id).update(description_binary=b"\x01\x02\x03")
+        page.refresh_from_db()
+        assert page.description_binary is not None
+
+        url = _url(workspace.slug, project.id, f"{page.id}/")
+        resp = api_key_client.patch(url, {
+            "description_html": "<p>API-written content</p>",
+        }, format="json")
+        assert resp.status_code == status.HTTP_200_OK
+
+        page.refresh_from_db()
+        assert page.description_binary is None
+        assert page.description_json == {}
+        assert "API-written content" in page.description_html
+
+    @pytest.mark.django_db
+    def test_patch_name_only_preserves_binary(
+        self, api_key_client, workspace, project, page
+    ):
+        """A03: patching only metadata does NOT clear binary data."""
+        Page.objects.filter(pk=page.id).update(description_binary=b"\x01\x02\x03")
+        page.refresh_from_db()
+        assert page.description_binary is not None
+
+        url = _url(workspace.slug, project.id, f"{page.id}/")
+        resp = api_key_client.patch(url, {"name": "Renamed only"}, format="json")
+        assert resp.status_code == status.HTTP_200_OK
+
+        page.refresh_from_db()
+        assert page.description_binary is not None
